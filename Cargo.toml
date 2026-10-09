@@ -7,10 +7,15 @@ edition = "2024"
 jni = "0.21.1"
 #blaze_ftc = { version = "0.1.0", path = "../blaze_ftc" }
 #eventually we should do this better, but for now I'm pinning it to a commit
-blaze_ftc = { version = "0.1.0", git = "https://github.com/owenpmckenna/blaze_ftc", rev = "5bb8072" }
+blaze_ftc = { version = "0.1.0", git = "https://github.com/owenpmckenna/blaze_ftc", rev = "af086ba" }
 log = "0.4.29"
 
 [lib]
 name = "blaze_ftc_quickstart"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

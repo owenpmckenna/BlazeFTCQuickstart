@@ -1,12 +1,13 @@
 use blaze_ftc::control::MotorPIDF::{MotorPIDF, PIDF};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 use blaze_ftc::control::gamepad::Gamepad;
 use blaze_ftc::control::hardware::{LynxHub, DO_MOTOR_CACHING, MOTOR_CACHING_THRESHOLD};
-use blaze_ftc::control::java_closure_system::JNICrossPinpointHandler;
+use blaze_ftc::control::java_closure_system::{JNICrossBulkReadHandler, JNICrossOctoQuadHandler, JNICrossPinpointHandler};
 use blaze_ftc::control::robot::{BulkReadHandler, GamepadHandler, MainThread, Robot, SdkPacketHandler, ThreadSafe};
-use blaze_ftc::crossbeam_channel::Sender;
+use blaze_ftc::crossbeam_channel::{unbounded, Sender};
 use blaze_ftc::sdk_proxy::proxy::TIMING_TRACKER;
 use blaze_ftc::serialization::command::Command;
 use blaze_ftc::serialization::command::Command::{Ack};
@@ -16,27 +17,47 @@ use blaze_ftc::serialization::lynx_commands::base_lynx_command::LynxCommand::Lyn
 use blaze_ftc::serialization::lynx_commands::lynx_commands::{DcMotorRunMode, LynxGetBulkDataResponseData, LynxGetMotorChannelModeResponseData};
 use blaze_ftc::serialization::lynx_commands::lynx_commands::DcMotorRunMode::RunWithoutEncoder;
 use blaze_ftc::serialization::packet::Packet;
+use blaze_ftc::telemetry::telemetry::Telemetry;
+use blaze_ftc::threads::repeating_scheduler::REP_SCHED;
 use blaze_ftc::threads::send::SEND_SATURATION;
 
 pub fn robot_init_neutrino(robot: &mut Robot) {
     log::info!("initing!");
-    DO_MOTOR_CACHING.store(false, Ordering::SeqCst);
+    DO_MOTOR_CACHING.store(true, Ordering::SeqCst);
     MOTOR_CACHING_THRESHOLD.store(1, Ordering::SeqCst);
-    robot.add_hub_0_handler(NeutrinoBRHandler::new(robot.hub_0));
-    if let Some(hub_1) = robot.hub_1 {
-        robot.add_hub_1_handler(NeutrinoBRHandler::new(hub_1))
-    }
-    robot.add_proxy_interceptor_hub_0(
-        MotorAckProxyInterceptor {}
-    );
-    robot.add_proxy_interceptor_hub_1(
-        MotorAckProxyInterceptor {}
-    );
+    //robot.add_proxy_interceptor_hub_0(
+    //    MotorAckProxyInterceptor {}
+    //);
+    //robot.add_proxy_interceptor_hub_1(
+    //    MotorAckProxyInterceptor {}
+    //);
+    let mut orders = vec![];
     robot.add_update_processor(process_update);
-    JNICrossPinpointHandler::put_on_robot(robot);
+    JNICrossPinpointHandler::put_on_robot(robot, &mut orders);
+    JNICrossOctoQuadHandler::put_on_robot(robot, &mut orders);
+    let mut add_tracker = false;
+    if JNICrossBulkReadHandler::put_on_robot(robot, true, &mut orders).is_none() {
+        robot.add_hub_0_handler(NeutrinoBRHandler::new(robot.hub_0));
+    } else {add_tracker = true}
+    if JNICrossBulkReadHandler::put_on_robot(robot, false, &mut orders).is_none() {
+        if let Some(hub_1) = robot.hub_1 {
+            robot.add_hub_1_handler(NeutrinoBRHandler::new(hub_1))
+        }
+    } else {add_tracker = true}
+    if true {
+        //generate_telemetry_thread(robot);
+    }
     //if you want to do performance testing, enable the neutrino gp handler
     //by uncommenting the next line. It lets you enable and disable some stuff at runtime
     // robot.add_gp_handler(NeutrinoGamepadHandler {});
+    if !orders.is_empty() {
+        let mut scheduler = REP_SCHED.lock().unwrap();
+        let res = scheduler.set_orders(orders);
+        log::info!("SCHEDULER FAIL --- reason: {:?}", res);
+        if let Ok(_) = res {
+            robot.add_on_kill_handler(scheduler.on_kill_handler());
+        }
+    }
 }
 static USE_NEUTRINO: OnceLock<AtomicBool> = OnceLock::new();
 static USE_NEUTRINO_EXTRAS: OnceLock<AtomicBool> = OnceLock::new();
@@ -273,4 +294,26 @@ impl BulkReadHandler for NeutrinoBRHandler {
         robot.telemetry.add_f64("neutrino pidf loop hz", 1_000_000.0 / elapsed.subsec_micros() as f64);
         self.last_update = Instant::now()
     }
+}
+
+fn generate_telemetry_thread(robot: &mut Robot) {
+    log::info!("starting telemetry thread");
+    let kill = unbounded();
+    let telemetry: &'static Telemetry = robot.telemetry;
+    robot.add_kill_signal_sender(kill.0);
+    thread::spawn(move || {
+        log::info!("spawned telemetry thread");
+        let mut i = 0;
+        while kill.1.try_recv().is_err() {
+            let saturation = f64::from_bits(SEND_SATURATION.load(Ordering::SeqCst));
+            let modded = saturation * 100.0;
+            telemetry.add_f64("UART write saturation", modded);
+            thread::sleep(Duration::from_millis(50));
+            if i % 2 == 0 {
+                log::info!("UART write saturation: {}", saturation);
+            }
+            i += 1;
+        }
+        log::info!("stopped telemetry thread");
+    });
 }
